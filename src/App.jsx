@@ -1,22 +1,34 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { Menu } from 'lucide-react';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Menu, DownloadCloud, RefreshCw } from 'lucide-react';
 import './index.css';
 
-// Configuración y Servicios
+// Configuración y Servicios Híbridos (Firebase Jefe + Sheets Empleado)
 import { parametros, ADMIN_PASSWORD, LOGO_URL } from './config/constants';
 import { getToday, getDaysRemaining, addMonthsToDate } from './services/utils';
-import { fetchDataFromSheetsApi, syncToSheetsApi } from './services/sheetsApi';
+import { subscribeToAllCollections } from './services/firebaseApi';
+import {
+  executeHybridSync,
+  setSheetsBackupStatusListener,
+  migrateFromSheetsToFirebase,
+  backupAllFirebaseToSheets
+} from './services/dataService';
 import { buildStandardWhatsAppMessage, buildEsetGiftMessage, openWhatsApp } from './services/whatsapp';
 
 // Interfaz Compartida (UI)
 import KgbNeonLogo from './ui/KgbNeonLogo';
 import Sidebar from './ui/Sidebar';
 import LoginScreen from './ui/LoginScreen';
-import { SyncIndicator, ToastContainer, ConfirmModal, EsetGiftModal } from './ui/FeedbackUI';
+import {
+  SyncIndicator,
+  DatabaseCenterModal,
+  ToastContainer,
+  ConfirmModal,
+  EsetGiftModal
+} from './ui/FeedbackUI';
 import ClientFormModal from './ui/ClientFormModal';
 import WaActionModal from './ui/WaActionModal';
 
-// Módulos Independientes
+// Módulos Independientes (100% Intactos)
 import Dashboard from './modules/Dashboard';
 import CatalogoOfertasView from './modules/CatalogoOfertasView';
 import RegalosVipHboView from './modules/RegalosVipHboView';
@@ -43,6 +55,12 @@ export default function App() {
   const [integrantes, setIntegrantes] = useState([{ id: 'int1', nombre: 'Equipo Principal', telefono: '51999999999' }]);
 
   const [syncStatus, setSyncStatus] = useState('conectando');
+  const [firebaseReady, setFirebaseReady] = useState(false);
+  const [sheetsBackupStatus, setSheetsBackupStatus] = useState('ok');
+  const [sheetsPending, setSheetsPending] = useState(0);
+  const [isDbModalOpen, setIsDbModalOpen] = useState(false);
+  const [dbBusyText, setDbBusyText] = useState('');
+
   const [activeTab, setActiveTab] = useState('dashboard');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [toast, setToast] = useState(null);
@@ -56,7 +74,7 @@ export default function App() {
 
   const showToast = (message, type = 'success') => {
     setToast({ message, type });
-    setTimeout(() => setToast(null), 3000);
+    setTimeout(() => setToast(null), 3500);
   };
 
   const handleLogin = (e) => {
@@ -71,41 +89,90 @@ export default function App() {
         setLoginError(true);
         setIsAuthenticating(false);
       }
-    }, 1200);
+    }, 900);
   };
 
-  const fetchDataFromSheets = useCallback(async () => {
-    setSyncStatus('sincronizando');
-    try {
-      const data = await fetchDataFromSheetsApi();
-      setClientes(data.clientes);
-      setCuentasMaster(data.masters);
-      setStockAV(data.stockAV);
-      setPlantillas(data.plantillas);
-      if (data.integrantes) setIntegrantes(data.integrantes);
-      setSyncStatus('sincronizado');
-    } catch (error) {
-      setSyncStatus('error');
-    }
+  // Escucha el estado del respaldo en segundo plano a Google Sheets ("El Empleado")
+  useEffect(() => {
+    setSheetsBackupStatusListener((status, pending) => {
+      setSheetsBackupStatus(status);
+      setSheetsPending(pending);
+    });
+    return () => setSheetsBackupStatusListener(null);
   }, []);
 
+  // Conexión en tiempo real a Firebase Firestore ("El Jefe")
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    setSyncStatus('conectando');
+
+    const unsubscribe = subscribeToAllCollections({
+      onClientes: (rows) => setClientes(rows),
+      onMasters: (rows) => setCuentasMaster(rows),
+      onStockAV: (rows) => setStockAV(rows),
+      onPlantillas: (rows) => setPlantillas(rows),
+      onIntegrantes: (rows) => setIntegrantes(rows),
+      onInitialLoadComplete: () => {
+        setFirebaseReady(true);
+        setSyncStatus('sincronizado');
+      },
+      onError: () => {
+        setSyncStatus('error');
+      }
+    });
+
+    return () => unsubscribe();
+  }, [isAuthenticated]);
+
+  // Función única que todos los módulos llaman: guarda YA en Firebase y respalda en Sheets en 2do plano
   const syncToSheets = async (accion, payload) => {
     setSyncStatus('sincronizando');
     try {
-      await syncToSheetsApi(accion, payload);
+      await executeHybridSync(accion, payload);
       setSyncStatus('sincronizado');
-      fetchDataFromSheets();
       return true;
     } catch (error) {
+      console.error('[Firebase Jefe] Error al guardar:', error);
       setSyncStatus('error');
-      showToast('Error al sincronizar con Google Sheets', 'error');
+      showToast('Error al guardar en Firebase (revisa reglas o conexión)', 'error');
       return false;
     }
   };
 
-  useEffect(() => {
-    fetchDataFromSheets();
-  }, [fetchDataFromSheets]);
+  // Migración en 1 clic: Google Sheets -> Firebase
+  const handleMigrateFromSheets = async () => {
+    if (dbBusyText) return;
+    setDbBusyText('Conectando con Google Sheets...');
+    try {
+      const counts = await migrateFromSheetsToFirebase((msg) => setDbBusyText(msg));
+      const total = counts.clientes + counts.masters + counts.stockAV + counts.plantillas + counts.integrantes;
+      showToast(`🚀 ¡Listo! ${total} registros migrados a Firebase (${counts.clientes} clientes)`);
+      setIsDbModalOpen(false);
+    } catch (err) {
+      console.error('Error migrando desde Sheets:', err);
+      showToast('No se pudo importar desde Google Sheets', 'error');
+    } finally {
+      setDbBusyText('');
+    }
+  };
+
+  // Respaldo total manual: Firebase -> Google Sheets
+  const handleForceBackupToSheets = async () => {
+    if (dbBusyText) return;
+    setDbBusyText('Iniciando respaldo total a Google Sheets...');
+    try {
+      const total = await backupAllFirebaseToSheets(
+        { clientes, cuentasMaster, stockAV, plantillas },
+        (msg) => setDbBusyText(msg)
+      );
+      showToast(`📋 ¡Respaldo completo! ${total} registros espejados en Google Sheets`);
+    } catch (err) {
+      console.error('Error respaldando a Sheets:', err);
+      showToast('Error parcial respaldando a Google Sheets', 'error');
+    } finally {
+      setDbBusyText('');
+    }
+  };
 
   useEffect(() => {
     document.title = 'KGB STREAMING';
@@ -181,7 +248,7 @@ export default function App() {
 
   const handleSaveClient = async (clientData, sendWhatsApp = false, tipoCuenta = 'master', idLlaveUsada = null, perfilesAdicionales = []) => {
     setIsClientModalOpen(false);
-    showToast('Guardando datos...');
+    showToast('Guardado al instante en Firebase ⚡');
 
     const isNew = !clientData.id;
     const finalClient = { ...clientData, id: isNew ? `C_${Date.now()}` : clientData.id };
@@ -202,13 +269,6 @@ export default function App() {
       }
     });
 
-    let newClientesList = [...clientes];
-    clientesAGuardar.forEach(c => {
-      if (isNew) newClientesList.unshift(c);
-      else newClientesList = newClientesList.map(existente => existente.id === c.id ? c : existente);
-    });
-    setClientes(newClientesList);
-
     for (const c of clientesAGuardar) {
       await syncToSheets('guardarCliente', c);
     }
@@ -217,7 +277,6 @@ export default function App() {
       const llave = stockAV.find(k => k.id === idLlaveUsada);
       if (llave) {
         const updatedLlave = { ...llave, estado: 'Usada', idCliente: finalClient.id };
-        setStockAV(prev => prev.map(k => k.id === idLlaveUsada ? updatedLlave : k));
         await syncToSheets('guardarLlave', updatedLlave);
       }
     }
@@ -242,7 +301,6 @@ export default function App() {
     }
 
     const updatedLlave = { ...llaveDisponible, estado: 'Usada', idCliente: client.id };
-    setStockAV(prev => prev.map(k => k.id === updatedLlave.id ? updatedLlave : k));
     await syncToSheets('guardarLlave', updatedLlave);
 
     const fechaInicio = getToday().toISOString().split('T')[0];
@@ -262,13 +320,19 @@ export default function App() {
       idMaster: '', perfil: '', pin: '', correoExterno: '', claveExterna: '', perfilExterno: ''
     };
 
-    setClientes(prev => [registroRegalo, ...prev]);
-    showToast('Regalo registrado y llave descontada');
+    showToast('Regalo guardado en Firebase y respaldado en Sheets');
     await syncToSheets('guardarCliente', registroRegalo);
 
     const msg = buildEsetGiftMessage({ client, llave: llaveDisponible.llave, fechaVencimiento, isAsiduo });
     openWhatsApp(client.telefono, msg, parametros.codigoPais);
   };
+
+  const isFirebaseEmpty =
+    firebaseReady &&
+    clientes.length === 0 &&
+    cuentasMaster.length === 0 &&
+    stockAV.length === 0 &&
+    plantillas.length === 0;
 
   if (!isAuthenticated) {
     return (
@@ -304,14 +368,53 @@ export default function App() {
               <span className="bg-gradient-to-r from-cyan-300 via-blue-400 to-fuchsia-400 bg-clip-text text-transparent truncate">{parametros.nombreNegocio}</span>
             </div>
           </div>
-          <div className="flex-shrink-0 ml-2"><SyncIndicator syncStatus={syncStatus} /></div>
+          <div className="flex-shrink-0 ml-2">
+            <SyncIndicator
+              syncStatus={syncStatus}
+              sheetsBackupStatus={sheetsBackupStatus}
+              sheetsPending={sheetsPending}
+              onOpenDbCenter={() => setIsDbModalOpen(true)}
+            />
+          </div>
         </header>
 
         <main className="flex-1 overflow-y-auto overflow-x-hidden p-3 sm:p-5 md:p-8 bg-[#f3f5fb] relative">
           <div className="hidden md:flex fixed inset-0 left-64 items-center justify-center pointer-events-none select-none z-0 overflow-hidden">
             <img src={LOGO_URL} alt="" referrerPolicy="no-referrer" decoding="async" className="w-[420px] h-[420px] object-contain opacity-[0.04]" />
           </div>
-          <div className="max-w-7xl mx-auto h-full relative z-10">
+
+          <div className="max-w-7xl mx-auto h-full relative z-10 space-y-6">
+            {/* BANNER AUTOMÁTICO DÍA 1: MIGRACIÓN EN 1 CLIC SI FIREBASE ESTÁ VACÍO */}
+            {isFirebaseEmpty && (
+              <div className="bg-gradient-to-r from-[#070818] via-[#0e1940] to-[#1d0b36] text-white p-5 sm:p-6 rounded-3xl border-2 border-cyan-400/50 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="inline-flex items-center px-2.5 py-1 rounded-full bg-cyan-500/20 border border-cyan-400/40 text-cyan-300 text-[11px] font-black uppercase">
+                    👑 Firebase Conectado y Listo (Día 1)
+                  </div>
+                  <h2 className="text-lg sm:text-xl font-black">¿Traemos todos tus clientes desde Google Sheets a Firebase ahora?</h2>
+                  <p className="text-xs text-slate-300">
+                    Con 1 clic copiamos tus clientes, cuentas máster, stock de antivirus y catálogo a Firebase. Luego Google Sheets seguirá respaldando todo automáticamente en segundo plano.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={!!dbBusyText}
+                  onClick={handleMigrateFromSheets}
+                  className="px-5 py-3.5 bg-gradient-to-r from-cyan-400 to-fuchsia-500 hover:from-cyan-300 hover:to-fuchsia-400 disabled:opacity-50 text-slate-950 font-black rounded-2xl shadow-lg flex items-center justify-center text-sm flex-shrink-0"
+                >
+                  {dbBusyText ? (
+                    <>
+                      <RefreshCw className="w-5 h-5 mr-2 animate-spin" /> {dbBusyText}
+                    </>
+                  ) : (
+                    <>
+                      <DownloadCloud className="w-5 h-5 mr-2" /> Importar Base de Sheets (1 Clic)
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
+
             {activeTab === 'dashboard' && <Dashboard stats={stats} urgentClients={urgentClients} setWaActionModal={setWaActionModal} processedClients={processedClients} stockAV={stockAV} handleGiveGift={handleGiveGift} setActiveTab={setActiveTab} showToast={showToast} />}
             {activeTab === 'catalogo' && <CatalogoOfertasView plantillas={plantillas} setPlantillas={setPlantillas} clientes={clientes} codigoPais={parametros.codigoPais} showToast={showToast} syncToSheets={syncToSheets} syncStatus={syncStatus} />}
             {activeTab === 'regalos_vip' && <RegalosVipHboView cuentasMaster={cuentasMaster} setCuentasMaster={setCuentasMaster} clientes={clientes} setClientes={setClientes} plantillas={plantillas} setPlantillas={setPlantillas} integrantes={integrantes} codigoPais={parametros.codigoPais} showToast={showToast} syncToSheets={syncToSheets} syncStatus={syncStatus} />}
@@ -351,6 +454,22 @@ export default function App() {
           triggerWhatsAppAlert={triggerWhatsAppAlert}
         />
       )}
+
+      <DatabaseCenterModal
+        isOpen={isDbModalOpen}
+        onClose={() => setIsDbModalOpen(false)}
+        counts={{
+          clientes: clientes.length,
+          masters: cuentasMaster.length,
+          stockAV: stockAV.length,
+          plantillas: plantillas.length
+        }}
+        syncStatus={syncStatus}
+        sheetsBackupStatus={sheetsBackupStatus}
+        busyText={dbBusyText}
+        onImportFromSheets={handleMigrateFromSheets}
+        onBackupToSheets={handleForceBackupToSheets}
+      />
 
       <EsetGiftModal client={esetGiftClient} onSelect={executeGiveGift} onClose={() => setEsetGiftClient(null)} />
       <ToastContainer toast={toast} />
