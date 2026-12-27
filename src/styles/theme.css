@@ -1,0 +1,14 @@
+@import "tailwindcss";
+
+:root {
+  --kgb-bg-dark: #060716;
+  --kgb-bg-deep: #040510;
+  --kgb-cyan: #00f2fe;
+  --kgb-magenta: #d946ef;
+  --kgb-surface: #f3f5fb;
+}
+
+/* Desactivación de destellos de opacidad para estabilidad total en Chrome Android */
+.animate-fadeIn {
+  opacity: 1;
+}
