@@ -12,7 +12,12 @@ import {
   migrateFromSheetsToFirebase,
   backupAllFirebaseToSheets
 } from './services/dataService';
-import { buildStandardWhatsAppMessage, buildEsetGiftMessage, openWhatsApp } from './services/whatsapp';
+import {
+  buildStandardWhatsAppMessage,
+  buildEsetGiftMessage,
+  openWhatsApp,
+  setWhatsAppLauncherListener
+} from './services/whatsapp';
 
 // Interfaz Compartida (UI)
 import KgbNeonLogo from './ui/KgbNeonLogo';
@@ -27,8 +32,9 @@ import {
 } from './ui/FeedbackUI';
 import ClientFormModal from './ui/ClientFormModal';
 import WaActionModal from './ui/WaActionModal';
+import WhatsAppFallbackModal from './ui/WhatsAppFallbackModal';
 
-// Módulos Independientes (100% Intactos)
+// Módulos Independientes
 import Dashboard from './modules/Dashboard';
 import CatalogoOfertasView from './modules/CatalogoOfertasView';
 import RegalosVipHboView from './modules/RegalosVipHboView';
@@ -71,6 +77,7 @@ export default function App() {
   const [editingClient, setEditingClient] = useState(null);
   const [initialCategory, setInitialCategory] = useState('streaming');
   const [waActionModal, setWaActionModal] = useState(null);
+  const [waFallbackData, setWaFallbackData] = useState(null);
 
   const showToast = (message, type = 'success') => {
     setToast({ message, type });
@@ -91,6 +98,14 @@ export default function App() {
       }
     }, 900);
   };
+
+  // Escucha el modal de respaldo cuando un navegador bloquea la ventana emergente de WhatsApp
+  useEffect(() => {
+    setWhatsAppLauncherListener((data) => {
+      setWaFallbackData(data);
+    });
+    return () => setWhatsAppLauncherListener(null);
+  }, []);
 
   // Escucha el estado del respaldo en segundo plano a Google Sheets ("El Empleado")
   useEffect(() => {
@@ -124,7 +139,6 @@ export default function App() {
     return () => unsubscribe();
   }, [isAuthenticated]);
 
-  // Función única que todos los módulos llaman: guarda YA en Firebase y respalda en Sheets en 2do plano
   const syncToSheets = async (accion, payload) => {
     setSyncStatus('sincronizando');
     try {
@@ -139,7 +153,6 @@ export default function App() {
     }
   };
 
-  // Migración en 1 clic: Google Sheets -> Firebase
   const handleMigrateFromSheets = async () => {
     if (dbBusyText) return;
     setDbBusyText('Conectando con Google Sheets...');
@@ -156,7 +169,6 @@ export default function App() {
     }
   };
 
-  // Respaldo total manual: Firebase -> Google Sheets
   const handleForceBackupToSheets = async () => {
     if (dbBusyText) return;
     setDbBusyText('Iniciando respaldo total a Google Sheets...');
@@ -233,19 +245,27 @@ export default function App() {
     });
   };
 
+  // Blindado con try/catch + cuentasMaster para enviar correo y clave + respaldo si hay popup blocker
   const triggerWhatsAppAlert = (client, type, tipoCuenta, arrayClientesMultiples = null, customOfferOptions = null) => {
-    const msg = buildStandardWhatsAppMessage({
-      client,
-      type,
-      tipoCuenta,
-      arrayClientesMultiples,
-      customOfferOptions,
-      plantillas
-    });
-    openWhatsApp(client.telefono, msg, parametros.codigoPais);
-    setWaActionModal(null);
+    try {
+      const msg = buildStandardWhatsAppMessage({
+        client,
+        type,
+        tipoCuenta,
+        arrayClientesMultiples,
+        customOfferOptions,
+        plantillas,
+        cuentasMaster
+      });
+      setWaActionModal(null);
+      openWhatsApp(client?.telefono, msg, parametros.codigoPais);
+    } catch (err) {
+      console.error('[WhatsApp] Error generando mensaje:', err);
+      showToast('Error al armar el mensaje de WhatsApp', 'error');
+    }
   };
 
+  // Abre WhatsApp SINCRÓNICAMENTE antes de los await para que ningún navegador lo bloquee
   const handleSaveClient = async (clientData, sendWhatsApp = false, tipoCuenta = 'master', idLlaveUsada = null, perfilesAdicionales = []) => {
     setIsClientModalOpen(false);
     showToast('Guardado al instante en Firebase ⚡');
@@ -269,6 +289,12 @@ export default function App() {
       }
     });
 
+    // 1. Abrir WhatsApp INMEDIATAMENTE dentro del gesto del usuario (evita bloqueo de popup)
+    if (sendWhatsApp) {
+      triggerWhatsAppAlert(finalClient, 'venta', tipoCuenta, clientesAGuardar);
+    }
+
+    // 2. Guardar en Firebase y respaldar en Google Sheets
     for (const c of clientesAGuardar) {
       await syncToSheets('guardarCliente', c);
     }
@@ -280,11 +306,10 @@ export default function App() {
         await syncToSheets('guardarLlave', updatedLlave);
       }
     }
-    if (sendWhatsApp) triggerWhatsAppAlert(finalClient, 'venta', tipoCuenta, clientesAGuardar);
   };
 
   const handleGiveGift = (client) => {
-    const llaveDisponible = stockAV.find(k => k.producto && k.producto.includes('ESET') && k.estado === 'Disponible');
+    const llaveDisponible = stockAV.find(k => k.producto && String(k.producto).includes('ESET') && k.estado === 'Disponible');
     if (!llaveDisponible) {
       showToast('No hay llaves de ESET disponibles en inventario', 'error');
       return;
@@ -294,17 +319,22 @@ export default function App() {
 
   const executeGiveGift = async (client, isAsiduo) => {
     setEsetGiftClient(null);
-    const llaveDisponible = stockAV.find(k => k.producto && k.producto.includes('ESET') && k.estado === 'Disponible');
+    const llaveDisponible = stockAV.find(k => k.producto && String(k.producto).includes('ESET') && k.estado === 'Disponible');
     if (!llaveDisponible) {
       showToast('No hay llaves de ESET disponibles en inventario', 'error');
       return;
     }
 
-    const updatedLlave = { ...llaveDisponible, estado: 'Usada', idCliente: client.id };
-    await syncToSheets('guardarLlave', updatedLlave);
-
     const fechaInicio = getToday().toISOString().split('T')[0];
     const fechaVencimiento = addMonthsToDate(fechaInicio, 1);
+
+    // 1. Abrir WhatsApp INMEDIATAMENTE dentro del clic del usuario
+    const msg = buildEsetGiftMessage({ client, llave: llaveDisponible.llave, fechaVencimiento, isAsiduo });
+    openWhatsApp(client.telefono, msg, parametros.codigoPais);
+
+    // 2. Descontar llave y registrar regalo en Firebase + Sheets
+    const updatedLlave = { ...llaveDisponible, estado: 'Usada', idCliente: client.id };
+    await syncToSheets('guardarLlave', updatedLlave);
 
     const registroRegalo = {
       id: `C_${Date.now()}_GIFT`,
@@ -322,9 +352,6 @@ export default function App() {
 
     showToast('Regalo guardado en Firebase y respaldado en Sheets');
     await syncToSheets('guardarCliente', registroRegalo);
-
-    const msg = buildEsetGiftMessage({ client, llave: llaveDisponible.llave, fechaVencimiento, isAsiduo });
-    openWhatsApp(client.telefono, msg, parametros.codigoPais);
   };
 
   const isFirebaseEmpty =
@@ -384,7 +411,6 @@ export default function App() {
           </div>
 
           <div className="max-w-7xl mx-auto h-full relative z-10 space-y-6">
-            {/* BANNER AUTOMÁTICO DÍA 1: MIGRACIÓN EN 1 CLIC SI FIREBASE ESTÁ VACÍO */}
             {isFirebaseEmpty && (
               <div className="bg-gradient-to-r from-[#070818] via-[#0e1940] to-[#1d0b36] text-white p-5 sm:p-6 rounded-3xl border-2 border-cyan-400/50 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
                 <div className="space-y-1">
@@ -393,7 +419,7 @@ export default function App() {
                   </div>
                   <h2 className="text-lg sm:text-xl font-black">¿Traemos todos tus clientes desde Google Sheets a Firebase ahora?</h2>
                   <p className="text-xs text-slate-300">
-                    Con 1 clic copiamos tus clientes, cuentas máster, stock de antivirus y catálogo a Firebase. Luego Google Sheets seguirá respaldando todo automáticamente en segundo plano.
+                    Con 1 clic copiamos tus clientes, cuentas máster, stock de antivirus y catálogo a Firebase.
                   </p>
                 </div>
                 <button
@@ -454,6 +480,11 @@ export default function App() {
           triggerWhatsAppAlert={triggerWhatsAppAlert}
         />
       )}
+
+      <WhatsAppFallbackModal
+        fallbackData={waFallbackData}
+        onClose={() => setWaFallbackData(null)}
+      />
 
       <DatabaseCenterModal
         isOpen={isDbModalOpen}
